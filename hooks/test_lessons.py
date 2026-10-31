@@ -151,5 +151,112 @@ class TestFailureHook(unittest.TestCase):
         self.assertEqual(ctx["hookSpecificOutput"]["additionalContext"].count("\n- "), 3)
 
 
+ASK_CHECK = {"final": r"(?:want me to|should i)\b(?:(?!\bor\b)[^?\n])*\?\s*$", "autonomous": True}
+
+
+def write_transcript(path, turns):
+    """turns: [(prompt, origin, assistant_text, [(tool, input)])]"""
+    lines = []
+    for prompt, origin, text, tools in turns:
+        lines.append({"type": "user", "turnOrigin": origin, "message": {"content": prompt}})
+        for name, inp in tools:
+            lines.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name, "input": inp}]}})
+            lines.append({"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}})
+        lines.append({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+    path.write_text("".join(json.dumps(r) + "\n" for r in lines))
+
+
+class TestChecks(unittest.TestCase):
+    def setUp(self):
+        self.home = pathlib.Path(tempfile.mkdtemp())
+        self.repo = tempfile.mkdtemp()
+        subprocess.run("git init -q && git commit -q --allow-empty -m init", shell=True, cwd=self.repo, check=True)
+        self.old_home, lessons.HOME = lessons.HOME, self.home / "lessons"
+        self.transcript = self.home / "t.jsonl"
+        lessons.add(lessons.path_for(self.repo, True), "In autonomous /loop work, start the next steps instead of proposing")
+        lessons.add(lessons.path_for(self.repo, True), "Commit messages carry no Claude attribution")
+        items = lessons.load(lessons.path_for(self.repo, True))
+        items[0]["check"] = ASK_CHECK
+        lessons.save(lessons.path_for(self.repo, True), items)
+
+    def tearDown(self):
+        lessons.HOME = self.old_home
+
+    def stop(self, sid="s1", **extra):
+        out = run_hook("stop", dict({"session_id": sid, "cwd": self.repo, "transcript_path": str(self.transcript)}, **extra))
+        return json.loads(out) if out else None
+
+    def test_check_round_trips_and_validates(self):
+        items = lessons.load(lessons.path_for(self.repo, True))
+        self.assertEqual(items[0]["check"], ASK_CHECK)
+        self.assertNotIn("check", items[1])
+        self.assertEqual(lessons.validate_check(ASK_CHECK), "")
+        for bad in [{}, {"autonomous": True}, {"final_not": "x"}, {"input": "x"}, {"final": "("}, {"final": "x", "foo": 1}, []]:
+            self.assertTrue(lessons.validate_check(bad), bad)
+
+    def test_cli_sets_and_clears_check(self):
+        env = dict(os.environ, AGENTMAXX_HOME=str(self.home))
+        cli = lambda *a: subprocess.run(["python3", str(HERE / "lessons.py"), *a], cwd=self.repo, env=env,
+                                        capture_output=True, text=True)
+        self.assertEqual(cli("check", "L2", "--global", '{"tool": "Bash", "input": "git commit.*Co-Authored-By: Claude"}').returncode, 0)
+        self.assertEqual(lessons.load(lessons.path_for(self.repo, True))[1]["check"]["tool"], "Bash")
+        self.assertIn("needs final or tool", cli("check", "L2", "--global", '{"autonomous": true}').stdout)
+        self.assertEqual(cli("check", "L2", "--global", "none").returncode, 0)
+        self.assertNotIn("check", lessons.load(lessons.path_for(self.repo, True))[1])
+
+    def test_ask_in_loop_blocks_once_per_session(self):
+        write_transcript(self.transcript, [
+            ("<command-name>/loop</command-name> keep fixing builds", "human", "Scheduled.", [("ScheduleWakeup", {"delaySeconds": 900})]),
+            ("how is it going?", "human", "Steps 1 and 2 are next. Want me to go ahead?", [])])
+        out = self.stop()
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("start the next steps instead of proposing", out["reason"])
+        self.assertNotIn("attribution", out["reason"])
+        self.assertIsNone(self.stop())  # once per lesson per session
+        self.assertIsNotNone(self.stop(sid="s2"))
+        self.assertIsNone(self.stop(sid="s3", stop_hook_active=True))
+
+    def test_narrow_misses(self):
+        # no loop: an ask in an interactive session is fine
+        write_transcript(self.transcript, [("so what now", "human", "Want me to go ahead?", [])])
+        self.assertIsNone(self.stop())
+        # a background agent finishing doesn't make the session autonomous
+        write_transcript(self.transcript, [("<task-notification>done</task-notification>", "task_notification",
+                                            "Want me to build that?", [])])
+        self.assertIsNone(self.stop())
+        # a genuine choice ("or") inside a loop is allowed
+        write_transcript(self.transcript, [
+            ("<command-name>/loop</command-name> go", "human", "ok", [("ScheduleWakeup", {})]),
+            ("status?", "human", "Want me to deploy b9 now, or keep going for a stronger batch?", [])])
+        self.assertIsNone(self.stop())
+        # the loop window closes after a few prompts without another wakeup
+        write_transcript(self.transcript, [("<command-name>/loop</command-name> go", "human", "ok", [])] +
+                         [(f"q{i}", "human", "done", []) for i in range(lessons.AUTONOMOUS_WINDOW)] +
+                         [("next?", "human", "Want me to start?", [])])
+        self.assertIsNone(self.stop())
+
+    def test_scheduled_turn_and_last_assistant_message(self):
+        write_transcript(self.transcript, [("keep going", "scheduled", "All done.", [])])
+        self.assertIsNone(self.stop())
+        out = self.stop(last_assistant_message="Two fixes left. Should I start them?")
+        self.assertEqual(out["decision"], "block")
+
+    def test_tool_check(self):
+        items = lessons.load(lessons.path_for(self.repo, True))
+        items[1]["check"] = {"tool": "Bash", "input": r"(?s)git commit.*Co-Authored-By: Claude"}
+        lessons.save(lessons.path_for(self.repo, True), items)
+        write_transcript(self.transcript, [("commit it", "human", "Committed.",
+                                            [("Bash", {"command": "git status"}), ("Read", {"file_path": "/x/git commit"})])])
+        self.assertIsNone(self.stop())
+        write_transcript(self.transcript, [("commit it", "human", "Committed.",
+                                            [("Bash", {"command": 'git commit -m "fix\n\nCo-Authored-By: Claude <x>"'})])])
+        self.assertIn("no Claude attribution", self.stop()["reason"])
+
+    def test_no_checks_means_no_transcript_read(self):
+        lessons.save(lessons.path_for(self.repo, True), lessons.load(lessons.path_for(self.repo, True))[1:])
+        with mock.patch.object(lessons, "read_records", side_effect=AssertionError("read")):
+            self.assertIsNone(self.stop())
+
+
 if __name__ == "__main__":
     unittest.main()
