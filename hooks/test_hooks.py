@@ -93,7 +93,7 @@ class TestGuard(unittest.TestCase):
 
     def test_replay_false_positives_allowed(self):
         for cmd in [
-            "find ~ -name '.env*'", "grep -n KEY .env | sed 's/=.*/=<set>/'", "grep K .env | cut -d= -f1", "cat .env | grep -c .",
+            "find ~ -name '.env*'", "jq '.env' ~/.claude/settings.json", "grep -n KEY .env | sed 's/=.*/=<set>/'", "grep K .env | cut -d= -f1", "cat .env | grep -c .",
             "grep -c 'A\\|B' .env", "grep -oE '^[A-Z_]+=' .env", "grep -oE '^D_(L|R)_(C|ON)?[A-Z_]*' .env", "grep -o '^ALPACA[A-Z_]*' .env", "grep -o '^\\(A\\|B\\)=' .env",
             "sed -i '' '/^K=/d' .env", "node --env-file=.env x.mjs", "systemd-run -p EnvironmentFile=/a/.env x",
             "while read d; do rm -rf \"$d\"; done", "if true; then printf 'A=1' >> .env; fi",

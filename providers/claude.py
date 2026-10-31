@@ -31,6 +31,7 @@ HOOKS = [
     ("PreToolUse", "WebSearch|WebFetch", "research_log.py", "", 10),
     ("PostToolUseFailure", "Bash|Edit|Write|MultiEdit", "lessons.py", " hook failure", 10),
     ("Stop", None, "review.py", "", 200),
+    ("Stop", None, "lessons.py", " hook stop", 10),
 ]
 HOOK_MARKER = "/agentmaxx/hooks/"
 

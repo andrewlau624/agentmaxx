@@ -297,6 +297,9 @@ def check_command(command: str) -> str | None:
             # find -name '.env*' is a name pattern, not a file read, unless -exec/-ok prints the matches
             names = set() if {"-exec", "-execdir", "-ok", "-okdir"} & set(args) else {
                 i + 1 for i, a in enumerate(args) if a in ("-name", "-iname", "-path", "-ipath")}
+            # jq '.env' file.json: the first positional is the filter, not a file
+            if cmd in ("jq", "yq", "gojq", "jaq") and not {"-f", "--from-file"} & set(args):
+                names |= {next((i for i, a in enumerate(args) if not a.startswith("-")), -1)}
             if (cmd not in NON_PRINTING and not counting and not git_quiet
                     and not _key_names_only(cmd, args) and not (line_reader and redacted[n + 1:n + 2] == [True])):
                 # git show HEAD:.env names the file after the colon
