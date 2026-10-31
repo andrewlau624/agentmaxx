@@ -31,7 +31,9 @@ class TestMisread(unittest.TestCase):
         # correction openers
         "no", "wait", "actually use the first approach", "not that, the other", "i meant the server",
         # typo-heavy
-        "can you tihnk about waht else", "why does none of the resaerch involve probabilities i fele like thats super important",
+        "can you tihnk about waht else",
+        # requests phrased as questions and "why" questions are not status checks
+        "can you add it to the list?", "why yhdoesnt it work on other coins", "tell me how much this saves now", "why does none of the resaerch involve probabilities i fele like thats super important",
     ]
     SKIP = [
         "ok", "yes", "continue", "go", "done", "thanks", "go ahead", "stop",
@@ -41,6 +43,11 @@ class TestMisread(unittest.TestCase):
         "browse schwab forums for as many strategies you can", "how long does hist probe take",
         "push this to a private repo on GitHub",
         "regardless at the end of these trades for the btc and eth, if youre confident in both and ready to trade them, run a combo",
+        # status / yes-no questions about the thread in flight: 30 fires in a week, none followed by a misread
+        "how is it looking so far?", "how close are we", "okay so now what", "is it reproducabel", "does it use ai rn",
+        "any updates to the live api?", "has it imrpoved at all", "so what is it looking now gie me accuracy",
+        # existential there/here
+        "youre getting closer to the msft vibe but not quite there yet. interactions feel off.",
     ]
 
     def test_fires(self):
@@ -55,6 +62,8 @@ class TestMisread(unittest.TestCase):
         self.assertEqual(pg.typo_count(["tihnk", "waht", "about", "else"]), 2)
         self.assertEqual(pg.typo_count(["polymarket", "sharadar", "supabase", "legs", "loop", "hold"]), 0)
         self.assertTrue(pg.known("alerts") and pg.known("tested") and pg.known("thats"))
+        # 2-3 letter tokens stay out: in a week of prompts most "near-miss" ones were real (pm, id, mid, hit, bot, ai)
+        self.assertEqual(pg.typo_count(["ti", "mae", "pm", "bot"]), 0)
 
 
 class TestAssumption(unittest.TestCase):

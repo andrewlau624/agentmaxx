@@ -18,7 +18,8 @@ only when a guard fires, otherwise nothing. Pure regex, no file I/O.
 
 Both lines are re-sent on every later turn, so each is kept short and the
 guards are tuned to fire on a minority of prompts (replayed over 30 days of
-this machine's typed prompts: misread ~20%, assumption ~8%). Evidence:
+this machine's typed prompts: misread ~13%, assumption ~8%; status questions and
+"there/here" exempted 2026-10-31 after the misread line fired on 23% of a week's prompts at ~11% precision). Evidence:
 23/68 corrections in that window were misreads; ClarifyCodeBench shows models
 catch a second ambiguity under 10% of the time and users override most pauses,
 so the default is check, not ask. Disable with AGENTMAXX_PROMPT_GUARD=0.
@@ -47,10 +48,20 @@ ACK = re.compile(r"^(ok(ay)?|yes|yep|yeah|y|sure|go|go ahead|do it|continue|proc
 SLASH = re.compile(r"^\s*/[\w-]+")
 PASTED = re.compile(r"<pasted_content|```|^\s*[{\[<]|\n[^\n]*\n[^\n]*\n|https?://\S{40,}", I)
 # A bare pointer with nothing in the prompt to point at.
+# "there"/"here" left out: in typed prompts they were existential ("is there", "not quite there yet"), never a pointer.
 DEICTIC = re.compile(r"\b(it|that|this|these|those|them|the other one|the same|same thing|like that|like this|"
-                     r"there|here|again|the rest|the others?|one more)\b", I)
+                     r"again|the rest|the others?|one more)\b", I)
 # Something in the prompt the pointer could refer to: a path, URL, symbol, number, quote or Name.
 REFERENT = re.compile(r"\w+/|/\w|~/|https?://|\b\w+[_.]\w+\b|\b[a-z]+[A-Z]\w*|\b[A-Z][a-z]{2,}|\d|[`\"]")
+# A status or yes/no question about the thread ("how close are we", "is it reproducible", "any updates?"). Its
+# "it" is the topic in flight and a wrong reading costs one answer, not wrong work: 0 of 30 such fires in a
+# week of typed prompts were followed by a misread. Requests phrased as questions ("can you add it?") and "why"
+# questions (a held-out "why doesnt it work on other coins" was misread) and "how about X" suggestions stay in.
+STATUS_Q = re.compile(r"^(?:(?:so|ok|okay|oaky|well|and|but|yeah|yes|alright|hey|now)\b[\s,.]*)*(?:"
+                      r"how(?! about)|hows|what|whats|where|wheres|when|which|who|any(?:thing)?\b(?! (?:more|other)\b)|"
+                      r"do you think|(?:is|isnt|are|arent|was|were|does|doesnt|did|didnt|has|hasnt|have|had|would|will|"
+                      r"could|should|can|cant)\s+(?:it|this|that|these|those|there|we|they|things|the|a|an|my|our|your|"
+                      r"i|anything|any)\b)", I)
 CORRECTION = re.compile(r"^\W*(no|nope|wait|hold on|actually|hmm|i meant|i mean|not that|not this|not like that|"
                         r"thats not|that's not|wrong|instead)\b", I)
 
@@ -174,10 +185,12 @@ def misread(prompt: str) -> bool:
         return False
     if CORRECTION.match(prompt):
         return True
-    if DEICTIC.search(prompt) and not REFERENT.search(prompt):
-        return True
     tokens = [t.replace("'", "") for t in re.findall(r"[a-z']+", prompt.lower())]
     if typo_count(tokens) >= 2:
+        return True
+    if STATUS_Q.match(prompt.replace("'", "")):
+        return False
+    if DEICTIC.search(prompt) and not REFERENT.search(prompt):
         return True
     # Nothing concrete at all: every word is everyday vocabulary and nothing names a thing.
     # One- to three-word prompts ("push", "so", "run it") are commands or acks, not misread risks.
