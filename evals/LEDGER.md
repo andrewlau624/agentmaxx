@@ -766,3 +766,30 @@ parallel with disjoint file ownership:
 metrics (families per research-day, counter-evidence share, re-search rate,
 "nothing passes" pairs) and the reviewer's false-positive rate; both need
 30 days of transcripts after install, per the plan in quality-research.md.
+
+## Iteration 24 (2026-10-31): audit the live hooks, fix what's noisy
+
+Live audit over 1,064 transcripts plus crafted-input fuzzing. Hooks fire and
+the agent reacts, but the blocking ones were noisy and guard had holes.
+
+- guard: closed bypasses (long flags, `(rm -rf ~)`, `curl | /bin/sh`,
+  `bash <(curl)`, `eval`, `curl | tee | sh`, `git -c .. push -f`, `+ref`,
+  `--mirror`, `HEAD:.env`, `.env*`, `.git-credentials`) and false positives
+  (writes to .env, key-name-only reads, redacting pipes, quoted text).
+  Replay over 50,518 historical Bash/Read calls: denials 113 -> 48, all 67
+  newly allowed were FPs, 2 newly denied were real; 10 FPs remain
+  (multi-line script text, remote ssh). Not caught: `find | xargs cat`.
+- verify/review: scope to files the session wrote (Edit/Write, Bash write
+  targets, subagent transcripts), whole tree only when unknowable (9 of 559
+  sessions). Replay: all 5 noise cases excluded, all useful blocks kept.
+  Test timeouts now kill the process group and stay "unverified". Coverage
+  note needs call/import syntax, not a bare word. Subagent-only edits now
+  trigger verify (2 of 311 sessions skipped before).
+- research_log: refetch keyed on (url, prompt), denied at most once.
+- lessons: failure-time match needs 2 content words or the failing program.
+- squeeze: long single lines capped; key regex bounded (13s -> 0.5s).
+  3-8k Bash band (20.8M chars, the biggest remaining Bash cost) measured:
+  lowering the threshold to 4k saves 36% of band chars but keeps only 61%
+  of later-quoted lines, so no. `AGENTMAXX_SQUEEZE_LINE_CAP=300` (opt-in)
+  saves 2.5% of all Bash chars. Failed commands can't be squeezed: the
+  PostToolUseFailure contract has no output replacement.

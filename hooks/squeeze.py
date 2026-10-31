@@ -40,6 +40,11 @@ BUDGET = int(os.environ.get("AGENTMAXX_SQUEEZE_BUDGET", "6000"))
 NOISY_THRESHOLD = int(os.environ.get("AGENTMAXX_SQUEEZE_NOISY_THRESHOLD", "3000"))
 NOISY_BUDGET = int(os.environ.get("AGENTMAXX_SQUEEZE_NOISY_BUDGET", "2000"))
 HEAD, TAIL = 15, 40
+# Line cap (experimental, default off): below THRESHOLD, cut lines longer than this to their two ends.
+# Replay over 6,270 real 3-8k outputs: cap 300 saves 4.2% of that band; lowering THRESHOLD instead
+# drops quoted lines about 1:1 with chars saved. 0 disables.
+LINE_CAP = int(os.environ.get("AGENTMAXX_SQUEEZE_LINE_CAP", "0"))
+LINE_CAP_MIN_SAVED = 400  # below this the note and the rewrite cost more than they save
 
 SIGNAL = re.compile(
     r"error|exception|traceback|fail|panic|fatal|assert|warning: unused|"
@@ -280,6 +285,19 @@ def _try_router(text: str, command: str, budget: int) -> str | None:
     return None
 
 
+def cap_long_lines(text: str, write_spill=spill) -> str:
+    """Cut lines over LINE_CAP to their two ends; spill the full text. Returns text unchanged when not worth it."""
+    lines = text.split("\n")
+    saved = sum(len(line) - LINE_CAP for line in lines if len(line) > LINE_CAP)
+    if saved < LINE_CAP_MIN_SAVED:
+        return text
+    long_n = sum(1 for line in lines if len(line) > LINE_CAP)
+    note = f"[agentmaxx: {long_n} line{'s' if long_n > 1 else ''} over {LINE_CAP} chars cut to their ends"
+    path = write_spill(text)
+    note += f"; full output saved to {path} (grep it instead of re-running)]" if path else "]"
+    return "\n".join(_cap(line, LINE_CAP) for line in lines).rstrip("\n") + "\n" + note
+
+
 def process(text: str, command: str, write_spill=spill) -> str | None:
     """Return the replacement for one output stream, or None when it should pass through untouched."""
     text, redacted = redact(text)
@@ -294,6 +312,8 @@ def process(text: str, command: str, write_spill=spill) -> str | None:
             out = text  # not worth a rewrite
     else:
         out = text
+    if LINE_CAP and out is text:
+        out = cap_long_lines(text, write_spill)
     if redacted:
         out += f"\n[agentmaxx: {redacted} secret-looking value{'s' if redacted > 1 else ''} redacted]"
     return out if out != text or redacted else None

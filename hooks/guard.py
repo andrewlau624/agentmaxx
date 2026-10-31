@@ -18,7 +18,7 @@ import shlex
 import sys
 
 SECRET_FILE = re.compile(
-    r"(^|/)(\.env(\.[\w.-]+)?|id_(rsa|ed25519|ecdsa)|[^/]*\.pem|[^/]*\.p12|\.netrc|\.npmrc|\.pypirc|credentials(\.json)?)$"
+    r"(^|/)(\.env(\.[\w.-]+)?|id_(rsa|ed25519|ecdsa)|[^/]*\.pem|[^/]*\.p12|\.netrc|\.npmrc|\.git-credentials|\.pypirc|credentials(\.json)?)$"
 )
 # ~/.ssh is covered by the id_* key names above; its config and known_hosts aren't secrets.
 SECRET_DIR = re.compile(r"(^|/)(\.aws|\.gnupg|\.config/gcloud|\.kube)(/|$)")
@@ -33,7 +33,7 @@ PROTECTED_BRANCH = {"main", "master", "production", "prod", "release"}
 PROTECT_MAIN = os.environ.get("AGENTMAXX_GUARD_PROTECT_MAIN") == "1"
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)(?:^|\n)\s*\2\s*(?:\n|$)", re.DOTALL)
 SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\n")
-WRAPPERS = {"sudo", "env", "nohup", "time", "command", "exec", "xargs", "nice"}
+WRAPPERS = {"sudo", "env", "nohup", "time", "command", "exec", "xargs", "nice", "do", "then", "else"}
 # Commands that can take a secrets path without printing its contents.
 NON_PRINTING = {
     "ls", "stat", "test", "[", "touch", "chmod", "chown", "rm", "mv", "cp", "ln", "rsync", "wc", "file",
@@ -51,26 +51,27 @@ GIT_PRINTS = {"show", "diff", "log", "cat-file", "blame", "grep"}
 # git global options that take a value before the subcommand: git -c k=v push, git -C dir reset
 GIT_VALUE_OPTS = {"-c", "-C", "--git-dir", "--work-tree", "--namespace"}
 SHELL = r"(?<![\w.-])(?:\S*/)?(?:ba|z|da|k)?sh\b"
-# curl | sh, curl | sudo -E bash, curl | /bin/sh, curl | env bash
-PIPE_TO_SHELL = re.compile(r"\b(?:curl|wget)\b[^|]*\|\s*(?:(?:sudo|env|nohup|command|exec|-\S+|\w+=\S*)\s+)*" + SHELL)
+# curl | sh, curl | tee f | sh, curl | sudo -E bash, curl | /bin/sh, curl | env bash
+PIPE_TO_SHELL = re.compile(r"\b(?:curl|wget)\b[^;&\n]*\|\s*(?:(?:sudo|env|nohup|command|exec|-\S+|\w+=\S*)\s+)*" + SHELL)
 # bash <(curl x), sh -c "$(curl x)", eval "$(wget -qO- x)", source <(curl x)
 SUBST_TO_SHELL = re.compile(r"(?:" + SHELL + r"|\b(?:eval|source)\b)[^|;&\n]*(?:<\(|\$\()\s*(?:curl|wget)\b")
 # a mention inside single quotes (printf '{"cmd":"curl x | sh"}') isn't run unless something shell-like is present
 SINGLE_QUOTED = re.compile(r"'[^']*'")
-RUNS_TEXT = re.compile(SHELL + r"|\b(?:eval|source|exec|xargs)\b|<<<")
+RUNS_TEXT = re.compile(SHELL + r"|\b(?:eval|source|exec|xargs|ssh)\b|<<<")
 WRITE_REDIRECT = re.compile(r"^(?:\d|&)?>>?\|?$")
 
 
 def _is_secret_path(path: str) -> bool:
-    path = os.path.expanduser(path.strip("'\""))
+    # .env* and .env.* glob to .env and .env.local; judge the stem
+    path = os.path.expanduser(path.strip("'\"")).rstrip("*?").rstrip(".")
     return bool(SECRET_FILE.search(path) or SECRET_DIR.search(path)) and not SAFE_SECRET.search(path)
 
 
 def _argv(segment: str) -> list[str]:
     try:
         argv = shlex.split(segment, posix=True)
-    except ValueError:
-        argv = segment.split()
+    except ValueError:  # unclosed quote, usually from ; or | inside ssh '...' or python -c "..."
+        argv = [t.strip("'\"") for t in segment.split()]
     while argv and (argv[0] in WRAPPERS or re.match(r"^\w+=", argv[0]) or argv[0][:1] in "({"):
         if argv[0][:1] in "({":  # (rm -rf ~) and { rm -rf ~; } are subshells/groups, not commands
             argv[0] = argv[0][1:]
@@ -94,6 +95,22 @@ def _argv(segment: str) -> list[str]:
     return argv
 
 
+def _pipe_split(segment: str) -> list[str]:
+    """Split on | outside quotes, so grep "A\\|B" .env stays one command; an unclosed quote runs to the end."""
+    out, start, quote, i = [], 0, "", 0
+    while i < len(segment):
+        ch = segment[i]
+        if ch == "\\" and quote != "'":
+            i += 1
+        elif ch in "'\"" and quote in ("", ch):
+            quote = "" if quote else ch
+        elif ch == "|" and not quote:
+            out.append(segment[start:i])
+            start = i + 1
+        i += 1
+    return out + [segment[start:]]
+
+
 def _rm_target_dangerous(target: str, assigned: set[str]) -> bool:
     t = target.rstrip("/")
     var = re.fullmatch(r"\$\{?(\w+)\}?(/\*?)?", target.rstrip("/") if target.endswith("/") else target)
@@ -110,10 +127,22 @@ def _key_names_only(cmd: str, args: list[str]) -> bool:
     if cmd == "cut":
         return ("-d=" in args or "=" in rest) and "-f1" in args
     if cmd in ("grep", "egrep") and any(re.fullmatch(r"-[A-Za-z]*o[A-Za-z]*", a) for a in args):
-        return bool(rest) and bool(re.fullmatch(r"\^?\[[\w-]+\][*+]", rest[0]))
+        # anchored name patterns: ^[A-Z_]*=, ^ALPACA[A-Z_]*, ^\(A\|B\)= -- no '.' or class that could reach the value
+        if not rest:
+            return False
+        pat, depth = re.sub(r"\\([|()])", r"\1", rest[0]), 0
+        for i, ch in enumerate(pat):
+            depth += (ch == "(") - (ch == ")")
+            if ch == "|" and depth == 0 and pat[i + 1:i + 2] != "^":
+                return False  # ^A|[a-z]+ : the unanchored branch matches inside values
+        return bool(re.fullmatch(r"\^[\w\[\]*+?|()-]*=?", pat.replace("|^", "|")))
     if cmd == "sed" and not any(a.startswith("-") and a not in ("-e", "-E") for a in args):
-        return bool(rest) and rest[0] in ("s/=.*//", "s/=.*//g")
+        return bool(rest) and bool(re.fullmatch(r"s/=\.\*/[^/&\\]*/g?", rest[0]))
     return False
+
+
+def _counts(cmd: str, args: list[str]) -> bool:
+    return cmd in ("grep", "rg", "egrep") and any(a in ("-c", "-l", "-L", "-q", "--count", "--quiet") for a in args)
 
 
 def check_command(command: str) -> str | None:
@@ -121,12 +150,13 @@ def check_command(command: str) -> str | None:
     # every script that merely mentions .env or curl | sh.
     command = HEREDOC.sub(lambda m: f"<<{m.group(2)}\n", command)
     assigned = set(re.findall(r"(?:^|[\s;&|])(\w+)=", command))
+    assigned |= set(re.findall(r"\b(?:for|read(?:\s+-\w+)*)\s+(\w+)", command))  # while read d; do rm -rf "$d"
     # VAR=$(grep KEY .env) captures the value without printing it: the safe pattern.
     command = re.sub(r"\b(\w+)=\$\((?:[^()]|\([^()]*\))*\)", r"\1=CAPTURED", command)
     lowered = command.lower()
     if (PIPE_TO_SHELL.search(lowered) or SUBST_TO_SHELL.search(lowered)) and RUNS_TEXT.search(SINGLE_QUOTED.sub("''", lowered)):
         return "piping a download straight into a shell runs unreviewed code; download, inspect, then run"
-    for inner in re.findall(r"\b(?:ba|z)?sh\s+-c\s+(['\"])(.+?)\1", command):
+    for inner in re.findall(r"(?:\b(?:ba|z)?sh\s+-c|\beval)\s+(['\"])(.+?)\1", command):
         reason = check_command(inner[1])
         if reason:
             return reason
@@ -140,8 +170,10 @@ def check_command(command: str) -> str | None:
         if ENV_DUMP.search(code):
             return "dumping the environment would leak secrets into the transcript; print the one variable you need"
     for segment in SEGMENT_SPLIT.split(command):
-        for piece in segment.split("|"):
-            argv = _argv(piece)
+        pieces = [_argv(p) for p in _pipe_split(segment)]
+        # grep KEY .env | sed 's/=.*/=set/' or | grep -c: the next stage drops values before they print
+        redacted = [bool(a) and (_key_names_only(a[0], a[1:]) or _counts(a[0], a[1:]) or a[0] == "wc") for a in pieces]
+        for n, argv in enumerate(pieces):
             if not argv:
                 continue
             cmd, args = argv[0], argv[1:]
@@ -158,7 +190,8 @@ def check_command(command: str) -> str | None:
                 sub = [a for a in args[i:] if not a.startswith("-")]
                 if sub[:1] == ["push"]:
                     forced = any(a == "--force" or a.startswith("--force=") or re.fullmatch(r"-[^-]*f[^-]*", a) for a in args[i:])
-                    if (forced and "--force-with-lease" not in args) or any(r.startswith("+") for r in sub[1:]):
+                    # --mirror force-updates and deletes every remote ref to match local
+                    if (forced and "--force-with-lease" not in args) or "--mirror" in args or any(r.startswith("+") for r in sub[1:]):
                         return "force-push rewrites shared history; use --force-with-lease on a feature branch or ask the user"
                     refs = {r.split(":")[-1].removeprefix("refs/heads/") for r in sub[1:]}
                     if PROTECT_MAIN and refs & PROTECTED_BRANCH:
@@ -173,12 +206,18 @@ def check_command(command: str) -> str | None:
             if cmd == "git" and "config" in args and any(a.lower() == "core.hookspath" for a in args) and len(
                     [a for a in args if not a.startswith("-")]) > 2:
                 return "changing core.hooksPath makes git run different code on every commit; ask the user first"
-            counting = cmd in ("grep", "rg", "egrep") and any(a in ("-c", "-l", "-L", "-q", "--count", "--quiet") for a in args)
+            counting = _counts(cmd, args)
             git_quiet = cmd == "git" and not ({a for a in args if not a.startswith("-")} & GIT_PRINTS)
-            if cmd not in NON_PRINTING and not counting and not git_quiet and not _key_names_only(cmd, args):
+            git_quiet |= cmd == "sed" and any(a.startswith(("-i", "--in-place")) for a in args)  # edits the file, prints nothing
+            # find -name '.env*' is a name pattern, not a file read, unless -exec/-ok prints the matches
+            names = set() if {"-exec", "-execdir", "-ok", "-okdir"} & set(args) else {
+                i + 1 for i, a in enumerate(args) if a in ("-name", "-iname", "-path", "-ipath")}
+            if (cmd not in NON_PRINTING and not counting and not git_quiet
+                    and not _key_names_only(cmd, args) and not redacted[n + 1:n + 2] == [True]):
                 # git show HEAD:.env names the file after the colon
                 if any(_is_secret_path(a.split("=", 1)[-1].split(":")[-1] if cmd == "git" else a.split("=", 1)[-1])
-                       for a in args if not a.startswith("-") or "=" in a):
+                       for i, a in enumerate(args) if (not a.startswith("-") or "=" in a) and i not in names
+                       and not re.match(r"-*(env-?file|EnvironmentFile)=", a, re.I)):  # loads it, doesn't print it
                     return "reading a secrets file would put credentials in the transcript; reference the variable name instead"
             if cmd in ("printenv", "env") and not args or (cmd == "set" and not args):
                 return "dumping the environment would leak secrets into the transcript; print the one variable you need"

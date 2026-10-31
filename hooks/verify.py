@@ -27,6 +27,7 @@ Test command, first match wins:
 """
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
@@ -212,17 +213,73 @@ def changed_symbols(cwd: str, added: list[tuple[str, int, str]]) -> dict[str, se
     return out
 
 
-def coverage_gaps(cwd: str, budget: float = COVERAGE_BUDGET) -> list[str]:
-    """Changed symbols with callers outside the edited files and no test file naming them,
-    as "sym (called from a.py:12, b.py:40)". Each git grep gets what is left of `budget`."""
-    lines = diff_lines(cwd)
+def caller_syntax(name: str) -> re.Pattern:
+    """A use of `name` as code: a call (`name(`, `obj.name(`, `new Name(`) or an import
+    (`import name`, `from m import a, name`, `import { name }`, `use a::name`). A bare word
+    in prose or a docstring ("keyword matching") is neither."""
+    n = re.escape(name)
+    return re.compile(rf"\b{n}\s*\(|^\s*(?:from\s+\S+\s+)?import\b.*\b{n}\b|^\s*(?:pub\s+)?use\s+.*\b{n}\b"
+                      rf"|\brequire\s*\(.*\b{n}\b|^\s*(?:const|let|var)\s*\{{[^}}]*\b{n}\b[^}}]*\}}\s*=")
+
+
+def docstring_lines(cwd: str, path: str) -> set[int]:
+    """1-based line numbers inside Python triple-quoted strings (docstrings), by a quote-state scan."""
+    if not path.endswith((".py", ".pyi")):
+        return set()
+    try:
+        with open(os.path.join(cwd, path), errors="replace") as fh:
+            text = fh.read(400_000)
+    except OSError:
+        return set()
+    inside: set[int] = set()
+    quote = None
+    for no, line in enumerate(text.splitlines(), 1):
+        start_inside = quote is not None
+        for m in re.finditer(r'"""|\'\'\'', line):
+            if quote is None:
+                quote = m.group()
+            elif m.group() == quote:
+                quote = None
+        if start_inside or quote is not None:
+            inside.add(no)
+    return inside
+
+
+def tested_modules(cwd: str) -> set[str] | None:
+    """Module stems that have a test file of their own anywhere in the repo (test_x.py, x_test.go,
+    x.test.ts, x.spec.js, tests/x.rs), tracked or untracked."""
+    try:
+        proc = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                              cwd=cwd, capture_output=True, text=True, errors="replace", timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    stems = set()
+    for rel in filter(None, proc.stdout.split("\0")):
+        if not CODE_FILE.search(rel) or not (TEST_FILE.search(rel) or SPEC_FILE.search(rel)):
+            continue
+        base = re.sub(r"\.[^.]*$", "", os.path.basename(rel))
+        stems.add(re.sub(r"^test_|_test$|\.(test|spec)$|_spec$", "", base))
+    return stems
+
+
+def coverage_gaps(cwd: str, budget: float = COVERAGE_BUDGET, paths: list[str] | None = None) -> list[str]:
+    """Changed symbols with callers outside the edited files and no test naming them (or no test
+    file for their module), as "sym (called from a.py:12, b.py:40)". `paths` scopes the changes to
+    this session's files (session_paths()); None means the whole tree. Each git grep gets what is
+    left of `budget`."""
+    lines = diff_lines(cwd, paths)
     if lines is None:
         return []
     added, _ = lines
     edited = {path for path, _, _ in added}
     deadline = time.monotonic() + budget
+    symbols = changed_symbols(cwd, added)
+    stems = tested_modules(cwd) if symbols else set()
     gaps = []
-    for name, defs in changed_symbols(cwd, added).items():
+    docstrings: dict[str, set[int]] = {}
+    for name, defs in symbols.items():
+        if stems and any(re.sub(r"\.[^.]*$", "", os.path.basename(p)) in stems for p in defs):
+            continue  # its module has a test file, which may exercise it without naming it
         left = deadline - time.monotonic()
         if left <= 0:
             break
@@ -232,6 +289,7 @@ def coverage_gaps(cwd: str, budget: float = COVERAGE_BUDGET) -> list[str]:
         except (OSError, subprocess.TimeoutExpired):
             break
         callers, tested = [], False
+        use = caller_syntax(name)
         for hit in proc.stdout.splitlines():
             path, _, rest = hit.partition(":")
             line_no, _, text = rest.partition(":")
@@ -242,8 +300,13 @@ def coverage_gaps(cwd: str, budget: float = COVERAGE_BUDGET) -> list[str]:
                 break
             if path in edited or path in defs or SYMBOL_DEF.match(text):
                 continue
-            if re.match(r"\s*(#|//|/?\*)", text) or not re.search(rf"\b{name}\b", STRING_LITERAL.sub('""', text)):
-                continue  # named in a comment or a string, not called
+            code = re.sub(r"\s(#|//).*$", "", STRING_LITERAL.sub('""', text))
+            if re.match(r"\s*(#|//|/?\*)", text) or not use.search(code):
+                continue  # named in a comment, a string or prose, not called or imported
+            if path not in docstrings:
+                docstrings[path] = docstring_lines(cwd, path)
+            if line_no.isdigit() and int(line_no) in docstrings[path]:
+                continue
             if len(callers) < COVERAGE_MAX_HITS:
                 callers.append(f"{path}:{line_no}")
         if callers and not tested:
@@ -252,14 +315,14 @@ def coverage_gaps(cwd: str, budget: float = COVERAGE_BUDGET) -> list[str]:
     return gaps
 
 
-def coverage_note(cwd: str, sid: str) -> str | None:
+def coverage_note(cwd: str, sid: str, paths: list[str] | None = None) -> str | None:
     """One note per session, or None. Disabled with AGENTMAXX_VERIFY_COVERAGE=0."""
     if os.environ.get("AGENTMAXX_VERIFY_COVERAGE") == "0":
         return None
     marker = baseline_path(sid) + ".coverage"
     if os.path.exists(marker):
         return None
-    gaps = coverage_gaps(cwd)
+    gaps = coverage_gaps(cwd, paths=paths)
     if not gaps:
         return None
     os.makedirs(STATE, exist_ok=True)
@@ -268,49 +331,117 @@ def coverage_note(cwd: str, sid: str) -> str | None:
             + ". Say explicitly which of these you exercised and which you did not.")
 
 
-def edited_this_session(transcript_path: str) -> bool:
-    try:
-        with open(transcript_path, errors="ignore") as fh:
-            for line in fh:
-                if '"tool_use"' not in line:
-                    continue
-                for block in (json.loads(line).get("message") or {}).get("content") or []:
-                    if isinstance(block, dict) and block.get("type") == "tool_use":
-                        name = block.get("name", "")
-                        command = (block.get("input") or {}).get("command", "")
-                        if name in EDIT_TOOLS or re.search(r"\bsed -i|\bpatch\b|>\s*\S+\.(py|ts|js|go|rs)\b", command):
-                            return True
-    except (OSError, json.JSONDecodeError):
-        return False
-    return False
-
-
-def session_paths(transcript_path: str, cwd: str) -> list[str] | None:
-    """Paths under cwd (relative to it) that this session's Edit/Write/MultiEdit/NotebookEdit
-    calls wrote, so the scans skip files the session never touched. None when the transcript
-    can't be read or has no such calls (Bash-only edits); callers then fall back to the whole tree."""
-    paths: set[str] = set()
-    try:
-        with open(transcript_path, errors="ignore") as fh:
+def tool_uses(transcript_path: str):
+    """(entry, tool_use block) for every tool call in the transcript and its subagents'
+    transcripts (<session>/subagents/*.jsonl): a subagent's edits are this session's work."""
+    base = transcript_path[:-6] if transcript_path.endswith(".jsonl") else transcript_path
+    subagents = sorted(glob.glob(os.path.join(glob.escape(base), "subagents", "*.jsonl"))) if transcript_path else []
+    for transcript in [transcript_path, *subagents]:
+        try:
+            fh = open(transcript, errors="ignore")
+        except OSError:
+            continue
+        with fh:
             for line in fh:
                 if '"tool_use"' not in line:
                     continue
                 try:
-                    content = (json.loads(line).get("message") or {}).get("content") or []
+                    entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(entry, dict):
+                    continue
+                content = (entry.get("message") or {}).get("content") or []
                 for block in content if isinstance(content, list) else []:
-                    if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") in EDIT_TOOLS:
-                        inp = block.get("input") or {}
-                        target = inp.get("file_path") or inp.get("notebook_path")
-                        if isinstance(target, str) and target:
-                            rel = os.path.relpath(os.path.realpath(os.path.join(cwd, target)), os.path.realpath(cwd))
-                            if not rel.startswith(".."):
-                                paths.add(rel)
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        yield entry, block
+
+
+def edited_this_session(transcript_path: str) -> bool:
+    for _, block in tool_uses(transcript_path):
+        command = (block.get("input") or {}).get("command", "")
+        if block.get("name", "") in EDIT_TOOLS or (isinstance(command, str) and re.search(
+                r"\bsed -i|\bpatch\b|>\s*\S+\.(py|ts|js|go|rs)\b", command)):
+            return True
+    return False
+
+
+HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?")
+QUOTED = re.compile(r"\"(?:\\.|[^\"\\])*\"|'[^']*'")
+# Commands that write files whose names aren't in the command line: the scan can't scope them.
+# (git checkout/stash/merge also write, but what they bring in isn't this session's own code.)
+OPAQUE_WRITE = re.compile(r"^(?:\S+/)?patch\b|^git\s+(?:-\S+\s+)*(?:apply|am)\b")
+
+
+def bash_targets(command: str, cwd: str) -> list[str] | None:
+    """Files a Bash command writes by name: `> f`, `>> f`, `tee [-a] f`, `sed -i ... f`, with any
+    `cd` before them applied. Heredoc bodies and quoted strings (code passed to python -c) are
+    skipped. None when it runs a writer whose targets aren't named (patch, git apply/checkout)."""
+    lines, kept, delim = command.splitlines(), [], None
+    for line in lines:
+        if delim is not None:
+            if line.strip() == delim:
+                delim = None
+            continue
+        m = HEREDOC.search(line)
+        if m:
+            delim = m.group(1)
+        kept.append(line)
+    text = "\n".join(kept)
+    # Keep a quoted string right after > or tee (a quoted file name); blank out the rest.
+    text = QUOTED.sub(lambda m: m.group() if re.search(r"(>|\btee(\s+-a)?)\s*$", text[:m.start()]) else '""', text)
+    out, here = [], cwd
+    for seg in re.split(r"&&|\|\||;|\n|\|", text):
+        seg = seg.strip()
+        if OPAQUE_WRITE.match(seg):
+            return None
+        m = re.match(r"cd\s+(\"[^\"]+\"|'[^']+'|\S+)\s*$", seg)
+        if m:
+            here = os.path.join(here, os.path.expanduser(m.group(1).strip("\"'")))
+            continue
+        found = re.findall(r"(?<![\d&>])>>?\s*(\"[^\"]+\"|'[^']+'|[^\s;&|<>()]+)", seg)
+        found += re.findall(r"\btee\s+(?:-a\s+)?(\"[^\"]+\"|'[^']+'|[^\s;&|<>()-][^\s;&|<>()]*)", seg)
+        m = re.match(r"(?:\S+/)?sed\s+(?:-\w*\s+)*-i\S*\s+.*\s(\S+)$", seg) or re.match(r"(?:\S+/)?sed\s+-i\S*\s+.*\s(\S+)$", seg)
+        if m:
+            found.append(m.group(1))
+        for target in found:
+            target = target.strip("\"'")
+            if target and not target.startswith(("/dev/", "$", "&")) and not re.search(r"[*?$`]", target):
+                out.append(os.path.join(here, os.path.expanduser(target)))
+    return out
+
+
+def session_paths(transcript_path: str, cwd: str) -> list[str] | None:
+    """Paths under cwd (relative to it) that this session's Edit/Write/MultiEdit/NotebookEdit
+    calls wrote, so the scans skip files the session never touched. Subagents' transcripts
+    (<session>/subagents/*.jsonl) count: their edits are this session's work. None when the
+    transcript can't be read or names no written file; callers then fall back to the whole tree.
+    [] when every named file is outside cwd."""
+    paths: set[str] = set()
+    named = False  # wrote some file by name, maybe outside cwd
+    try:
+        open(transcript_path).close()
     except OSError:
         return None
-    # No Edit/Write paths means the session edited through Bash (sed -i, >): scan the whole tree.
-    return sorted(paths) or None
+    for entry, block in tool_uses(transcript_path):
+        inp = block.get("input") or {}
+        if block.get("name") in EDIT_TOOLS:
+            targets = [inp.get("file_path") or inp.get("notebook_path")]
+        elif block.get("name") == "Bash" and isinstance(inp.get("command"), str):
+            targets = bash_targets(inp["command"], entry.get("cwd") or cwd)
+            if targets is None:
+                return None  # wrote files it doesn't name: scan the whole tree
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, str) and target:
+                named = True
+                rel = os.path.relpath(os.path.realpath(os.path.join(cwd, target)), os.path.realpath(cwd))
+                if not rel.startswith(".."):
+                    paths.add(rel)
+    # Named files, none here: this repo isn't what the session edited. Nothing named: it wrote
+    # files some other way (a script, a generator), so scan the whole tree.
+    return sorted(paths) if paths or named else None
 
 
 def detect(cwd: str) -> str | None:
@@ -442,7 +573,8 @@ def main() -> int:
             ratchet_base: set[str] | None = set(json.load(fh))
     except (OSError, json.JSONDecodeError):
         ratchet_base = None
-    cheats = cheat_findings(cwd, ratchet_base, session_paths(event.get("transcript_path", ""), cwd)) or []
+    paths = session_paths(event.get("transcript_path", ""), cwd)
+    cheats = cheat_findings(cwd, ratchet_base, paths) or []
     result = run_tests(command, cwd) if command else None
     if fingerprint and (result is not None or not command):  # a timeout stays unverified next stop
         os.makedirs(STATE, exist_ok=True)
@@ -464,7 +596,7 @@ def main() -> int:
             problems.append(test_problem)
         if notice:
             notices.append(notice)
-    note = coverage_note(cwd, sid) if (not command or (result is not None and result[0] == 0)) else None
+    note = coverage_note(cwd, sid, paths) if (not command or (result is not None and result[0] == 0)) else None
     out: dict = {}
     if problems:
         out = {"decision": "block", "reason": "\n\n".join(problems + ([note] if note else []))}

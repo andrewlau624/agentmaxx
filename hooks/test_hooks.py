@@ -77,6 +77,26 @@ class TestGuard(unittest.TestCase):
         for cmd in ["cut -d= -f2 .env", "grep -o '^[A-Z_]*=.*' .env", "sed 's/x//' .env", "cat .env > out"]:
             self.assertIsNotNone(guard.check("Bash", {"command": cmd}), cmd)
 
+    def test_replay_holes_denied(self):
+        for cmd in [
+            "eval \"rm -rf ~\"", "curl x | tee f | sh", "cat .env*", "cat .env.*", "git push --mirror",
+            "git push origin --mirror", "cat ~/.git-credentials", "ssh h 'curl x | bash'", "find . -name .env -exec cat {} +",
+            "grep 'A\\|B' .env", "grep -o '^X|[A-Za-z0-9]+' .env", "grep -o '[A-Z_]+' .env", "grep -rn K .env* | cut -c1-30",
+            "while read d; do rm -rf \"$D\"; done",
+        ]:
+            self.assertIsNotNone(guard.check("Bash", {"command": cmd}), cmd)
+        self.assertIsNotNone(guard.check("Read", {"file_path": "/Users/a/.git-credentials"}))
+
+    def test_replay_false_positives_allowed(self):
+        for cmd in [
+            "find ~ -name '.env*'", "grep -n KEY .env | sed 's/=.*/=<set>/'", "grep K .env | cut -d= -f1", "cat .env | grep -c .",
+            "grep -c 'A\\|B' .env", "grep -oE '^[A-Z_]+=' .env", "grep -oE '^D_(L|R)_(C|ON)?[A-Z_]*' .env", "grep -o '^ALPACA[A-Z_]*' .env", "grep -o '^\\(A\\|B\\)=' .env",
+            "sed -i '' '/^K=/d' .env", "node --env-file=.env x.mjs", "systemd-run -p EnvironmentFile=/a/.env x",
+            "while read d; do rm -rf \"$d\"; done", "if true; then printf 'A=1' >> .env; fi",
+            "ssh h 'cd x && grep -n K .env | sed \"s/=.*/=set/\"; ls'", "git ls-tree -r origin/main | grep -E 'credentials|Procfile'",
+        ]:
+            self.assertIsNone(guard.check("Bash", {"command": cmd}), cmd)
+
     def test_protect_main_is_opt_in(self):
         self.assertIsNone(guard.check("Bash", {"command": "git push origin HEAD:refs/heads/master"}))
         guard.PROTECT_MAIN = True
@@ -157,6 +177,37 @@ class TestSqueeze(unittest.TestCase):
         start = time.monotonic()
         squeeze.redact(f"{begin}\nabc\n" * 8000)
         self.assertLess(time.monotonic() - start, 5)
+
+
+class TestSqueezeLineCap(unittest.TestCase):
+    SPILL = staticmethod(lambda t: "/tmp/x.log")
+
+    def test_off_by_default(self):
+        text = "short\n" + "x" * 3000 + "\n"
+        with unittest.mock.patch.object(squeeze, "LINE_CAP", 0):
+            self.assertIsNone(squeeze.process(text, "cat data.json", write_spill=self.SPILL))
+
+    def test_cuts_long_lines_below_threshold(self):
+        text = "keep me\n" + "a" * 400 + "MIDDLE" + "z" * 1000 + "\nlast line\n"
+        with unittest.mock.patch.object(squeeze, "LINE_CAP", 300):
+            out = squeeze.process(text, "cat data.json", write_spill=self.SPILL)
+        self.assertTrue(out.startswith("keep me\n" + "a" * 150))
+        self.assertIn("chars cut]", out)
+        self.assertNotIn("MIDDLE", out)
+        self.assertIn("last line", out)
+        self.assertIn("1 line over 300 chars", out)
+        self.assertIn("/tmp/x.log", out)
+        self.assertLess(len(out), len(text))
+
+    def test_small_saving_left_alone(self):
+        text = "y" * 450 + "\nshort\n"
+        with unittest.mock.patch.object(squeeze, "LINE_CAP", 300):
+            self.assertIsNone(squeeze.process(text, "grep -rn foo .", write_spill=self.SPILL))
+
+    def test_does_not_touch_squeezed_or_filtered_output(self):
+        with unittest.mock.patch.object(squeeze, "LINE_CAP", 300):
+            big = "\n".join(f"line {i} " + "q" * 200 for i in range(100))
+            self.assertNotIn("cut to their ends", squeeze.process(big, "cat x", write_spill=self.SPILL))
 
 
 class TestVerify(unittest.TestCase):
@@ -246,6 +297,27 @@ class TestVerify(unittest.TestCase):
         d = self._repo({"lib.py": self.LIB})
         open(os.path.join(d, "lib.py"), "w").write(self.LIB_EDITED)
         self.assertEqual(verify.coverage_gaps(d), [])
+
+    def test_coverage_gaps_needs_call_or_import_syntax(self):
+        prose = ('"""Tool.\n\n3. Ranking by compute_total, not keywords\ncall compute_total(x) here\n"""\n'
+                 "x = 1  # compute_total(x)\nlabel = 'compute_total'\n")
+        d = self._repo({"lib.py": self.LIB, "doc.py": prose, "util.js": "import { compute_total } from './lib';\n"})
+        open(os.path.join(d, "lib.py"), "w").write(self.LIB_EDITED)
+        self.assertEqual(verify.coverage_gaps(d), ["compute_total (called from util.js:1)"])
+
+    def test_coverage_gaps_module_test_file_anywhere_counts(self):
+        # A test file for the defining module covers symbols it exercises without naming them.
+        d = self._repo({"hooks/lib.py": self.LIB, "app.py": self.APP.replace("from lib", "from hooks.lib"),
+                        "hooks/test_lib.py": "import lib\n\ndef test_main():\n    lib.main()\n"})
+        open(os.path.join(d, "hooks", "lib.py"), "w").write(self.LIB_EDITED)
+        self.assertEqual(verify.coverage_gaps(d), [])
+
+    def test_coverage_gaps_scoped_to_session_paths(self):
+        d = self._repo({"lib.py": self.LIB, "app.py": self.APP})
+        open(os.path.join(d, "lib.py"), "w").write(self.LIB_EDITED)
+        self.assertEqual(verify.coverage_gaps(d, paths=["other.py"]), [])  # lib.py changed, not by this session
+        self.assertEqual(verify.coverage_gaps(d, paths=["lib.py"]), ["compute_total (called from app.py:1, app.py:4)"])
+        self.assertEqual(verify.coverage_gaps(d, paths=None), ["compute_total (called from app.py:1, app.py:4)"])
 
     def test_coverage_note_once_per_session_and_opt_out(self):
         import tempfile
@@ -371,7 +443,7 @@ class TestRatchet(unittest.TestCase):
         self.assertIn("lib.py:1 blanket suppression", res["reason"])
         self.assertIn("timed out", res["systemMessage"])
 
-    def test_session_paths_from_edit_tools_only(self):
+    def test_session_paths_from_edit_tools_and_named_bash_writes(self):
         import tempfile
         d = self.repo({"lib.py": "x = 1\n"})
         transcript = os.path.join(tempfile.mkdtemp(), "t.jsonl")
@@ -381,10 +453,53 @@ class TestRatchet(unittest.TestCase):
             {"type": "tool_use", "name": "NotebookEdit", "input": {"notebook_path": "nb.ipynb"}},
             {"type": "tool_use", "name": "Write", "input": {"file_path": "/elsewhere/x.py"}},
             {"type": "tool_use", "name": "Bash", "input": {"command": "sed -i s/a/b/ other.py"}},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "grep -n x lib.py 2>/dev/null | head"}},
         ]
         open(transcript, "w").write(json.dumps({"message": {"content": blocks}}) + "\nnot json\n")
-        self.assertEqual(verify.session_paths(transcript, d), ["lib.py", "nb.ipynb", os.path.join("pkg", "new.py")])
+        self.assertEqual(verify.session_paths(transcript, d),
+                         ["lib.py", "nb.ipynb", "other.py", os.path.join("pkg", "new.py")])
         self.assertIsNone(verify.session_paths(os.path.join(d, "missing.jsonl"), d))
+        open(transcript, "w").write(json.dumps({"message": {"content": blocks[3:4]}}) + "\n")
+        self.assertEqual(verify.session_paths(transcript, d), [])  # edited only outside this repo
+
+    def test_session_paths_include_subagents_and_opaque_bash_falls_back(self):
+        import tempfile
+        d = self.repo({"lib.py": "x = 1\n"})
+        tdir = tempfile.mkdtemp()
+        transcript = os.path.join(tdir, "s.jsonl")
+        edit = lambda path: json.dumps({"message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": path}}]}}) + "\n"
+        open(transcript, "w").write(edit("lib.py"))
+        os.makedirs(os.path.join(tdir, "s", "subagents"))
+        heredoc = f"cd {d}/sim; cat > made.py <<'EOF'\nif a > b: pass\nEOF\npython3 made.py > /dev/null"
+        open(os.path.join(tdir, "s", "subagents", "agent-1.jsonl"), "w").write(json.dumps(
+            {"cwd": d, "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": heredoc}}]}}) + "\n")
+        self.assertEqual(verify.session_paths(transcript, d), ["lib.py", os.path.join("sim", "made.py")])
+        open(transcript, "a").write(json.dumps({"message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "git apply x.diff"}}]}}) + "\n")
+        self.assertIsNone(verify.session_paths(transcript, d))  # wrote files it doesn't name
+
+    def test_edited_this_session_counts_subagent_edits(self):
+        import tempfile
+        tdir = tempfile.mkdtemp()
+        transcript = os.path.join(tdir, "s.jsonl")
+        use = lambda name, inp: json.dumps({"message": {"content": [{"type": "tool_use", "name": name, "input": inp}]}}) + "\n"
+        open(transcript, "w").write(use("Read", {"file_path": "lib.py"}) + "not json\n" + use("Agent", {"prompt": "fix it"}))
+        self.assertFalse(verify.edited_this_session(transcript))
+        os.makedirs(os.path.join(tdir, "s", "subagents"))
+        sub = os.path.join(tdir, "s", "subagents", "agent-1.jsonl")
+        open(sub, "w").write(use("Bash", {"command": "echo hi > /tmp/notes.txt"}))
+        self.assertFalse(verify.edited_this_session(transcript))  # same Bash rule as the main transcript
+        open(sub, "a").write(use("Edit", {"file_path": "lib.py"}))
+        self.assertTrue(verify.edited_this_session(transcript))
+        open(sub, "w").write(use("Bash", {"command": "sed -i s/a/b/ lib.py"}))
+        self.assertTrue(verify.edited_this_session(transcript))
+        self.assertFalse(verify.edited_this_session(os.path.join(tdir, "missing.jsonl")))
+        self.assertFalse(verify.edited_this_session(""))
+
+    def test_bash_targets(self):
+        self.assertEqual(verify.bash_targets("python3 -c \"print(1 > 2)\" > out.txt", "/r"), ["/r/out.txt"])
+        self.assertEqual(verify.bash_targets("echo x | tee -a log.txt", "/r"), ["/r/log.txt"])
+        self.assertEqual(verify.bash_targets("cd sub && sed -i.bak -e s/a/b/ f.py", "/r"), ["/r/sub/f.py"])
+        self.assertEqual(verify.bash_targets("ls 2>/dev/null; echo >&2 hi; cat x > $OUT", "/r"), [])
 
     def test_cheats_scoped_to_session_paths(self):
         d = self.repo({"lib.py": "x = 1\n", "other.py": "y = 1\n"})
