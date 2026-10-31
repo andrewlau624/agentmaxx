@@ -806,3 +806,10 @@ the agent reacts, but the blocking ones were noisy and guard had holes.
   optional per-lesson `check` enforced at Stop (once per lesson/session).
   Replay: only L11 (ask-instead-of-act in autonomous turns) is precise
   enough, 10/14 true. Not registered or enabled on the live store yet.
+- poll loops (552 back-to-back sleep/poll turns, $115, 12% of spend since
+  10-24): 549 of them in one riftlab subagent-heavy session. Claude Code's
+  own block only covers a leading `sleep >= 25` (17 turns). Deny-second-wait
+  hook replay saves 34% but fires 364 times, mostly outside real poll runs;
+  not shipped, parked outside the repo. `BASH_MAX_TIMEOUT_MS=3600000` would
+  save ~66% ideal (58% of loops already hit the 10 min cap) - a settings
+  call for the user, not made.
