@@ -59,6 +59,9 @@ SUBST_TO_SHELL = re.compile(r"(?:" + SHELL + r"|\b(?:eval|source)\b)[^|;&\n]*(?:
 SINGLE_QUOTED = re.compile(r"'[^']*'")
 RUNS_TEXT = re.compile(SHELL + r"|\b(?:eval|source|exec|xargs|ssh)\b|<<<")
 WRITE_REDIRECT = re.compile(r"^(?:\d|&)?>>?\|?$")
+SSH_VALUE_OPTS = set("BbcDEeFIiJLlmOoPpQRSWw")
+# readers whose output lines are whole file lines, so a later s/=.*// stage really drops every value
+LINE_READERS = {"cat", "grep", "egrep", "rg", "head", "tail", "sort", "uniq", "tac"}
 
 
 def _is_secret_path(path: str) -> bool:
@@ -111,6 +114,61 @@ def _pipe_split(segment: str) -> list[str]:
     return out + [segment[start:]]
 
 
+def _segments(command: str) -> list[str]:
+    """Split on && || ; and newlines outside quotes, so python -c / sed / echo text isn't read as commands.
+
+    $( ) inside double quotes is a command again. An unclosed quote falls back to splitting everywhere.
+    """
+    out, start, stack, i = [], 0, [""], 0
+    while i < len(command):
+        ch, top = command[i], stack[-1]
+        if top == "'":
+            if ch == "'":
+                stack.pop()
+        elif ch == "\\":
+            i += 1
+        elif top == '"' and ch == '"':
+            stack.pop()
+        elif command.startswith("$(", i):
+            stack.append("$(")
+            i += 1
+        elif top == '"':
+            pass
+        elif ch in "'\"":
+            stack.append(ch)
+        elif ch == "(" and top:
+            stack.append("(")
+        elif ch == ")" and top in ("$(", "("):
+            stack.pop()
+        elif ch in ";\n" or command.startswith(("&&", "||"), i):
+            out.append(command[start:i])
+            i += 1 if ch in ";\n" else 2
+            start = i
+            continue
+        i += 1
+    if any(c in ("'", '"') for c in stack):
+        return SEGMENT_SPLIT.split(command)
+    return out + [command[start:]]
+
+
+def _remote_command(argv: list[str]) -> str | None:
+    """ssh h 'cmd' / bash -c 'cmd' / docker exec c sh -lc 'cmd': the text another shell will run."""
+    for k, a in enumerate(argv):
+        name = os.path.basename(a)
+        if name == "ssh":  # also timeout 30 ssh h '...'
+            i = 1
+            while i < len(argv) and argv[i].startswith("-"):
+                i += 2 if len(argv[i]) == 2 and argv[i][1] in SSH_VALUE_OPTS else 1
+            return " ".join(argv[i + 1:]) or None  # ssh joins the remote args with spaces
+        if re.fullmatch(r"(?:ba|z|da|k)?sh", name) or (name == "su" and k == 0):
+            for j in range(k + 1, len(argv) - 1):
+                if re.fullmatch(r"-[a-z]*c", argv[j]):
+                    return argv[j + 1]
+        if name == "eval" and k == 0:
+            return " ".join(argv[1:])
+    return None
+
+
 def _rm_target_dangerous(target: str, assigned: set[str]) -> bool:
     t = target.rstrip("/")
     var = re.fullmatch(r"\$\{?(\w+)\}?(/\*?)?", target.rstrip("/") if target.endswith("/") else target)
@@ -156,6 +214,11 @@ def check_command(command: str) -> str | None:
     lowered = command.lower()
     if (PIPE_TO_SHELL.search(lowered) or SUBST_TO_SHELL.search(lowered)) and RUNS_TEXT.search(SINGLE_QUOTED.sub("''", lowered)):
         return "piping a download straight into a shell runs unreviewed code; download, inspect, then run"
+    # echo "$(cat .env)": echo prints what the substitution read ([ -n "$(tail -c1 .env)" ] doesn't)
+    for inner in re.findall(r"\b(?:echo|printf)\b[^;&|\n]*?\$\(((?:[^()]|\([^()]*\))*)\)", command):
+        reason = check_command(inner)
+        if reason:
+            return reason
     for inner in re.findall(r"(?:\b(?:ba|z)?sh\s+-c|\beval)\s+(['\"])(.+?)\1", command):
         reason = check_command(inner[1])
         if reason:
@@ -169,14 +232,36 @@ def check_command(command: str) -> str | None:
             return "this one-liner reads a secrets file into the transcript; reference the variable name instead"
         if ENV_DUMP.search(code):
             return "dumping the environment would leak secrets into the transcript; print the one variable you need"
-    for segment in SEGMENT_SPLIT.split(command):
-        pieces = [_argv(p) for p in _pipe_split(segment)]
+    for segment in _segments(command):
+        raw = _pipe_split(segment)
+        pieces = [_argv(p) for p in raw]
         # grep KEY .env | sed 's/=.*/=set/' or | grep -c: the next stage drops values before they print
         redacted = [bool(a) and (_key_names_only(a[0], a[1:]) or _counts(a[0], a[1:]) or a[0] == "wc") for a in pieces]
         for n, argv in enumerate(pieces):
             if not argv:
                 continue
             cmd, args = argv[0], argv[1:]
+            remote = _remote_command(argv)
+            if remote is not None:
+                reason = check_command(remote)
+                if reason:
+                    return reason
+                if cmd == "ssh":
+                    continue  # the remote command was judged on its own
+            # find . -name '.env*' | xargs cat: the names become arguments to a printing command
+            if n and re.match(r"\s*(?:sudo\s+)?xargs\b", raw[n]) and any(_is_secret_path(a) for a in pieces[n - 1][1:]):
+                xs, skip = [], False
+                for a in argv:  # drop xargs' own options: -0, -I {}, -n 1
+                    if skip or a.startswith("-"):
+                        skip = not skip and a in ("-I", "-n", "-P", "-L", "-d", "-E", "-s")
+                    else:
+                        xs.append(a)
+                if xs and os.path.basename(xs[0]) not in NON_PRINTING and not _counts(xs[0], argv):
+                    return "reading a secrets file would put credentials in the transcript; reference the variable name instead"
+            # tail -c 200 .env | sed 's/=.*//' leaks the cut first line; only whole-line readers can be redacted
+            line_reader = cmd in LINE_READERS and not (cmd in ("head", "tail") and any(
+                a.startswith(("-c", "--bytes")) for a in args)) and not (cmd in ("grep", "egrep", "rg") and any(
+                re.fullmatch(r"-[A-Za-z]*o[A-Za-z]*", a) for a in args))
             flags = "".join(a.lstrip("-") for a in args if a.startswith("-") and not a.startswith("--"))
             flags += "r" * ("--recursive" in args) + "f" * ("--force" in args)
             if cmd == "rm" and "r" in flags.lower() and "f" in flags:
@@ -213,7 +298,7 @@ def check_command(command: str) -> str | None:
             names = set() if {"-exec", "-execdir", "-ok", "-okdir"} & set(args) else {
                 i + 1 for i, a in enumerate(args) if a in ("-name", "-iname", "-path", "-ipath")}
             if (cmd not in NON_PRINTING and not counting and not git_quiet
-                    and not _key_names_only(cmd, args) and not redacted[n + 1:n + 2] == [True]):
+                    and not _key_names_only(cmd, args) and not (line_reader and redacted[n + 1:n + 2] == [True])):
                 # git show HEAD:.env names the file after the colon
                 if any(_is_secret_path(a.split("=", 1)[-1].split(":")[-1] if cmd == "git" else a.split("=", 1)[-1])
                        for i, a in enumerate(args) if (not a.startswith("-") or "=" in a) and i not in names
