@@ -793,3 +793,16 @@ the agent reacts, but the blocking ones were noisy and guard had holes.
   of later-quoted lines, so no. `AGENTMAXX_SQUEEZE_LINE_CAP=300` (opt-in)
   saves 2.5% of all Bash chars. Failed commands can't be squeezed: the
   PostToolUseFailure contract has no output replacement.
+- ui_check (Stop note when frontend files changed with no browser check):
+  research said 35% vs 14% bug reports; replay over 144 frontend turns
+  since 10-03 didn't hold up: next-prompt bug report 5/48 flagged vs 11/86
+  checked. Complaints were interaction bugs screenshots miss. Not shipped;
+  code parked outside the repo.
+- prompt_guard: status questions exempt, there/here not pointers. Same-week
+  fires 23% -> 13%, hand precision 11% -> 20%, recall 8/11 kept. Held-out
+  (1,574 older prompts): fires 18% -> 13%, proxy precision flat, proxy
+  recall 11/54 -> 8/54.
+- lessons: h/x counters never moved because nothing calls `vote`. Added an
+  optional per-lesson `check` enforced at Stop (once per lesson/session).
+  Replay: only L11 (ask-instead-of-act in autonomous turns) is precise
+  enough, 10/14 true. Not registered or enabled on the live store yet.
