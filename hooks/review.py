@@ -149,12 +149,17 @@ def _untracked_lines(cwd: str, path: str) -> int:
         return MAX_FILE_LINES + 1
 
 
-def collect_diff(cwd: str, max_file: int = MAX_FILE_LINES, max_total: int = MAX_TOTAL_LINES) -> str | None:
+def collect_diff(cwd: str, max_file: int = MAX_FILE_LINES, max_total: int = MAX_TOTAL_LINES,
+                 paths: list[str] | None = None) -> str | None:
     """Staged + unstaged + untracked changes as one unified diff, minus lockfiles and
     files with more than max_file changed lines. None when nothing is reviewable
-    or the total is over max_total lines."""
-    numstat = _git(cwd, "diff", "HEAD", "--numstat", "--no-color", "--no-ext-diff")
-    untracked = _git(cwd, "ls-files", "--others", "--exclude-standard")
+    or the total is over max_total lines. `paths` (verify.session_paths()) limits it
+    to the files the session wrote; None means the whole tree."""
+    if paths is not None and not paths:
+        return None
+    spec = ["--", *paths] if paths else []
+    numstat = _git(cwd, "--literal-pathspecs", "diff", "HEAD", "--numstat", "--no-color", "--no-ext-diff", *spec)
+    untracked = _git(cwd, "--literal-pathspecs", "ls-files", "--others", "--exclude-standard", *spec)
     if numstat is None or untracked is None:
         return None
     tracked: list[str] = []
@@ -286,10 +291,11 @@ def decide(event: dict, run=run_reviewer) -> dict | None:
     sid = event.get("session_id", "")
     if headless(transcript) or already_reviewed(sid):
         return None
-    if not load_verify().edited_this_session(transcript):
+    verify = load_verify()
+    if not verify.edited_this_session(transcript):
         return None
     cwd = event.get("cwd") or os.getcwd()
-    diff = collect_diff(cwd)
+    diff = collect_diff(cwd, paths=verify.session_paths(transcript, cwd))
     if diff is None:
         return None
     task = task_statement(transcript) or "(the user's request was not recorded; judge the diff on its own terms)"

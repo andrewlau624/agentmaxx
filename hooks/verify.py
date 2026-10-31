@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -89,14 +90,18 @@ SYMBOL_DEF = re.compile(
 )
 
 
-def diff_lines(cwd: str) -> tuple[list[tuple[str, int, str]], dict[str, int]] | None:
+def diff_lines(cwd: str, paths: list[str] | None = None) -> tuple[list[tuple[str, int, str]], dict[str, int]] | None:
     """Added (file, line, text) in the uncommitted tree, untracked files included,
-    plus the net count of assertion lines removed per test file."""
+    plus the net count of assertion lines removed per test file. `paths` limits both
+    to those files (session_paths()); None means the whole tree."""
+    if paths is not None and not paths:
+        return [], {}
+    spec = ["--", *paths] if paths else []
     try:
-        diff = subprocess.run("git diff HEAD -U0 --no-color --no-ext-diff", shell=True, cwd=cwd,
-                              capture_output=True, text=True, errors="replace", timeout=10)
-        untracked = subprocess.run("git ls-files --others --exclude-standard -z", shell=True, cwd=cwd,
-                                   capture_output=True, text=True, errors="replace", timeout=10)
+        diff = subprocess.run(["git", "--literal-pathspecs", "diff", "HEAD", "-U0", "--no-color", "--no-ext-diff", *spec],
+                              cwd=cwd, capture_output=True, text=True, errors="replace", timeout=10)
+        untracked = subprocess.run(["git", "--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", *spec],
+                                   cwd=cwd, capture_output=True, text=True, errors="replace", timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if diff.returncode != 0:
@@ -129,9 +134,9 @@ def diff_lines(cwd: str) -> tuple[list[tuple[str, int, str]], dict[str, int]] | 
     return added, {k: v for k, v in removed_asserts.items() if v > 0}
 
 
-def cheat_findings(cwd: str, baseline: set[str] | None = None) -> list[str] | None:
+def cheat_findings(cwd: str, baseline: set[str] | None = None, paths: list[str] | None = None) -> list[str] | None:
     """Ratchet findings on added lines, minus any that matched at SessionStart."""
-    lines = diff_lines(cwd)
+    lines = diff_lines(cwd, paths)
     if lines is None:
         return None
     added, removed_asserts = lines
@@ -280,6 +285,34 @@ def edited_this_session(transcript_path: str) -> bool:
     return False
 
 
+def session_paths(transcript_path: str, cwd: str) -> list[str] | None:
+    """Paths under cwd (relative to it) that this session's Edit/Write/MultiEdit/NotebookEdit
+    calls wrote, so the scans skip files the session never touched. None when the transcript
+    can't be read or has no such calls (Bash-only edits); callers then fall back to the whole tree."""
+    paths: set[str] = set()
+    try:
+        with open(transcript_path, errors="ignore") as fh:
+            for line in fh:
+                if '"tool_use"' not in line:
+                    continue
+                try:
+                    content = (json.loads(line).get("message") or {}).get("content") or []
+                except json.JSONDecodeError:
+                    continue
+                for block in content if isinstance(content, list) else []:
+                    if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") in EDIT_TOOLS:
+                        inp = block.get("input") or {}
+                        target = inp.get("file_path") or inp.get("notebook_path")
+                        if isinstance(target, str) and target:
+                            rel = os.path.relpath(os.path.realpath(os.path.join(cwd, target)), os.path.realpath(cwd))
+                            if not rel.startswith(".."):
+                                paths.add(rel)
+    except OSError:
+        return None
+    # No Edit/Write paths means the session edited through Bash (sed -i, >): scan the whole tree.
+    return sorted(paths) or None
+
+
 def detect(cwd: str) -> str | None:
     if os.environ.get("AGENTMAXX_VERIFY_CMD"):
         return os.environ["AGENTMAXX_VERIFY_CMD"]
@@ -319,11 +352,23 @@ def failing_ids(output: str) -> set[str]:
 
 
 def run_tests(command: str, cwd: str) -> tuple[int, str] | None:
+    """(exit code, output), or None on timeout. The command gets its own process group so a
+    timeout kills the whole tree, not just the shell (which would leak the test runner)."""
+    proc = subprocess.Popen(command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True)
     try:
-        proc = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=TIMEOUT)
+        out, err = proc.communicate(timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.communicate(timeout=5)  # reap; a grandchild that left the group could hold the pipes
+        except subprocess.TimeoutExpired:
+            pass
         return None
-    return proc.returncode, proc.stdout + proc.stderr
+    return proc.returncode, out + err
 
 
 def tree_fingerprint(cwd: str) -> str | None:
@@ -397,9 +442,9 @@ def main() -> int:
             ratchet_base: set[str] | None = set(json.load(fh))
     except (OSError, json.JSONDecodeError):
         ratchet_base = None
-    cheats = cheat_findings(cwd, ratchet_base) or []
+    cheats = cheat_findings(cwd, ratchet_base, session_paths(event.get("transcript_path", ""), cwd)) or []
     result = run_tests(command, cwd) if command else None
-    if fingerprint:
+    if fingerprint and (result is not None or not command):  # a timeout stays unverified next stop
         os.makedirs(STATE, exist_ok=True)
         with open(seen_path, "w") as fh:
             fh.write(fingerprint)

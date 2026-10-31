@@ -127,6 +127,19 @@ class TestFailureHook(unittest.TestCase):
         self.assertEqual(run_hook("failure", {"tool_name": "Bash", "tool_input": "weird", "session_id": "s3",
                                               "cwd": self.repo, "error": None}), "")
 
+    def test_one_shared_word_is_not_a_match(self):
+        lessons.add(lessons.path_for(self.repo, False), "Scope new CSS to the component, never global selectors")
+        lessons.add(lessons.path_for(self.repo, False), "Stop the /loop when the session scope changes")
+        for error in ["KeyError: 'scope' in config loader", "Cannot get new css module"]:
+            self.assertEqual(run_hook("failure", {"tool_name": "Bash", "tool_input": {"command": "pytest -q"},
+                                                  "session_id": "s5", "cwd": self.repo, "error": error}), "", error)
+
+    def test_two_shared_words_match(self):
+        lessons.add(lessons.path_for(self.repo, False), "Regenerate the protobuf stubs after editing schema files")
+        ctx = run_hook("failure", {"tool_name": "Bash", "tool_input": {"command": "make build"}, "session_id": "s6",
+                                   "cwd": self.repo, "error": "protobuf stubs out of date with schema"})
+        self.assertIn("Regenerate the protobuf stubs", ctx)
+
     def test_caps_at_three_best_matches(self):
         for rule in ["Check the deploy logs before retrying", "Deploy only from main after the tests pass",
                      "A deploy that fails twice needs a human, stop retrying", "Roll back the deploy before debugging logs",

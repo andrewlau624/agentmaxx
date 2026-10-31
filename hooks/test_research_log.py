@@ -76,6 +76,14 @@ class TestDecide(unittest.TestCase):
         self.assertIsNone(rl.decide([prior], "s1", "WebFetch", "https://docs.example.com/b"))
         self.assertIsNone(rl.decide([prior], "s2", "WebFetch", "https://docs.example.com/a"))
 
+    def test_fetch_keys_on_prompt_and_denies_once(self):
+        prior = dict(entry("fetch", "https://docs.example.com/a", "s1"), prompt="summarise")
+        items = [prior]
+        self.assertIsNone(rl.decide(items, "s1", "WebFetch", "https://docs.example.com/a", "list the flags"))
+        self.assertIs(rl.decide(items, "s1", "WebFetch", "https://docs.example.com/a", "summarise"), prior)
+        items.append(dict(kind="deny", ts=2.0, session="s1", text=prior["text"], prior_ts=1.0, prior_text=prior["text"]))
+        self.assertIsNone(rl.decide(items, "s1", "WebFetch", "https://docs.example.com/a", "summarise"))
+
 
 class TestHook(unittest.TestCase):
     def setUp(self):
@@ -117,8 +125,18 @@ class TestHook(unittest.TestCase):
     def test_fetch_denied_only_on_exact_repeat(self):
         self.assertIsNone(self.run_hook("WebFetch", {"url": "https://x.io/docs/1", "prompt": "p"}))
         self.assertIsNone(self.run_hook("WebFetch", {"url": "https://x.io/docs/2", "prompt": "p"}))
-        out = self.run_hook("WebFetch", {"url": "https://x.io/docs/1", "prompt": "again"})
+        out = self.run_hook("WebFetch", {"url": "https://x.io/docs/1", "prompt": "p"})
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("re-run the same call and it will go through", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_fetch_new_prompt_and_rerun_after_deny_go_through(self):
+        url = "https://x.io/docs/1"
+        self.assertIsNone(self.run_hook("WebFetch", {"url": url, "prompt": "list the flags"}))
+        self.assertIsNone(self.run_hook("WebFetch", {"url": url, "prompt": "what is the default timeout"}))
+        self.assertIsNotNone(self.run_hook("WebFetch", {"url": url, "prompt": "list the flags"}))
+        self.assertIsNone(self.run_hook("WebFetch", {"url": url, "prompt": "list the flags"}))  # retry after a failure
+        kinds = [i["kind"] for i in rl.load(rl.path_for(str(self.repo)))]
+        self.assertEqual(kinds, ["fetch", "fetch", "deny", "fetch"])
 
     def test_disabled_by_env(self):
         q = "schwab margin requirement leveraged etf tqqq maintenance"

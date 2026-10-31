@@ -71,7 +71,8 @@ REDACT = [
     (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "[redacted:google-key]"),
     (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"), "[redacted:gitlab-token]"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[redacted:jwt]"),
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S), "[redacted:private-key]"),
+    # Bounded body: an unbounded .*? rescans to end-of-text from every BEGIN line lacking an END (quadratic).
+    (re.compile(r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----.{0,10000}?-----END [A-Z ]{0,40}PRIVATE KEY-----", re.S), "[redacted:private-key]"),
     (re.compile(r"(?i)(authorization:\s*bearer\s+)[A-Za-z0-9._~+/=-]{16,}"), r"\1[redacted:bearer]"),
     (re.compile(r"(://[^/\s:@]+:)[^@\s/]{6,}(@)"), r"\1[redacted]\2"),
 ]
@@ -203,8 +204,16 @@ def redact(text: str) -> tuple[str, int]:
     return text, count
 
 
+def _cap(line: str, limit: int) -> str:
+    """Cut one overlong line (minified bundles, base64 blobs) to its two ends."""
+    if len(line) <= limit:
+        return line
+    half = limit // 2
+    return f"{line[:half]}…[{len(line) - 2 * half:,} chars cut]…{line[-half:]}"
+
+
 def squeeze(text: str, spill_path: str | None, budget: int = BUDGET, command: str = "") -> str:
-    lines = fold(filter_lines(text.splitlines(), command))
+    lines = [_cap(line, budget // 4) for line in fold(filter_lines(text.splitlines(), command))]
     if len("\n".join(lines)) <= budget:
         body = lines
     else:

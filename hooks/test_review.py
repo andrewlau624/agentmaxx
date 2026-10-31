@@ -147,6 +147,20 @@ class TestDiffFiltering(unittest.TestCase):
         self.assertIsNotNone(review.collect_diff(self.repo, max_total=50))
         self.assertIsNone(review.collect_diff(self.repo, max_total=5))
 
+    def test_paths_limit_to_session_files(self):
+        (pathlib.Path(self.repo) / "a.py").write_text("def f():\n    return 5\n")
+        (pathlib.Path(self.repo) / "big.py").write_text("x = 9\n" * 10)
+        (pathlib.Path(self.repo) / "judge.jsonl").write_text('{"old": 1}\n')  # long-untracked, not ours
+        (pathlib.Path(self.repo) / "new.py").write_text("y = 1\n")
+        diff = review.collect_diff(self.repo, paths=["a.py", "new.py"])
+        self.assertIn("return 5", diff)
+        self.assertIn("+y = 1", diff)
+        self.assertNotIn("big.py", diff)
+        self.assertNotIn("judge.jsonl", diff)
+        self.assertIsNone(review.collect_diff(self.repo, paths=["judge-other.py"]))
+        self.assertIsNone(review.collect_diff(self.repo, paths=[]))
+        self.assertIn("judge.jsonl", review.collect_diff(self.repo))  # None: whole tree, as before
+
 
 class TestDecide(unittest.TestCase):
     def setUp(self):
@@ -191,6 +205,10 @@ class TestDecide(unittest.TestCase):
         self.assertIn("Done.", seen["prompt"])
         self.assertTrue(review.already_reviewed("s1"))
         self.assertTrue((self.dir / "state" / "s1.raw").exists())
+
+    def test_diff_scoped_to_session_edited_paths(self):
+        review.decide(self.event(), run=lambda p, c: "[]")
+        review.collect_diff.assert_called_once_with(self.tmp.name, paths=["a.py"])
 
     def test_allows_on_empty_list_and_records(self):
         self.assertIsNone(review.decide(self.event(), run=lambda p, c: "[]"))

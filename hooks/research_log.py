@@ -8,8 +8,9 @@ shared by every clone and worktree. On each WebSearch the query is normalised
 compared by Jaccard with the repo's earlier queries. A near-duplicate is denied
 with a reason that names the prior query and date and asks for a new angle.
 Each prior match is denied at most once per session, so a deliberate re-run
-goes through on the second try. WebFetch is only deduped on the exact URL
-within the same session: adjacent doc pages across sessions are legitimate.
+goes through on the second try. WebFetch is only deduped on the exact URL and
+prompt within the same session (adjacent doc pages across sessions, or a new
+question about the same page, are legitimate), and also only once per session.
 
 Why: in 30 days of transcripts, 12% of swing-trader searches had a >=0.5
 Jaccard twin in a different session, and the worst chain was 13 queries in one
@@ -101,19 +102,20 @@ def jaccard(a: frozenset, b: frozenset) -> float:
     return len(a & b) / len(a | b) if a or b else 0.0
 
 
-def decide(items: list[dict], session: str, tool: str, text: str) -> dict | None:
+def decide(items: list[dict], session: str, tool: str, text: str, prompt: str = "") -> dict | None:
     """The prior entry this call duplicates, or None if it may run."""
+    already = {(it.get("prior_ts"), it.get("prior_text")) for it in items
+               if it.get("kind") == "deny" and it.get("session") == session}
     if tool == "WebFetch":
         for it in items:
-            if it.get("kind") == "fetch" and it.get("session") == session and it.get("text") == text:
+            if (it.get("kind") == "fetch" and it.get("session") == session and it.get("text") == text
+                    and it.get("prompt", "") == prompt and (it.get("ts"), it.get("text")) not in already):
                 return it
         return None
     raw = words(text)
     norm = raw - STOP
     if len(norm) < MIN_WORDS:
         return None
-    already = {(it.get("prior_ts"), it.get("prior_text")) for it in items
-               if it.get("kind") == "deny" and it.get("session") == session}
     best, best_j = None, 0.0
     for it in items:
         if it.get("kind") != "search" or (it.get("ts"), it.get("text")) in already:
@@ -146,23 +148,27 @@ def hook() -> int:
     inp = event.get("tool_input") or {}
     text = (inp.get("query") if tool == "WebSearch" else inp.get("url")) or ""
     text = " ".join(text.split())
+    prompt = " ".join(str(inp.get("prompt") or "").split()) if tool == "WebFetch" else ""
     if not text:
         return 0
     session = event.get("session_id") or ""
     path = path_for(event.get("cwd") or os.getcwd())
     items = load(path)
-    prior = decide(items, session, tool, text)
+    prior = decide(items, session, tool, text, prompt)
     now = time.time()
     if prior is not None:
         append(path, dict(kind="deny", ts=now, session=session, text=text,
                           prior_ts=prior.get("ts"), prior_text=prior.get("text")))
         reason = deny_reason(prior) if tool == "WebSearch" else (
-            f"Already fetched this URL in this session (\"{text[:160]}\"); the content is in context. "
-            "Re-run the same call if you really need it again.")
+            f"Already fetched this URL with this prompt in this session (\"{text[:160]}\"); the content is in "
+            "context. If that fetch failed or you need it again, re-run the same call and it will go through.")
         json.dump({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                           "permissionDecisionReason": reason}}, sys.stdout)
         return 0
-    append(path, dict(kind="search" if tool == "WebSearch" else "fetch", ts=now, session=session, text=text))
+    entry = dict(kind="search" if tool == "WebSearch" else "fetch", ts=now, session=session, text=text)
+    if tool == "WebFetch":
+        entry["prompt"] = prompt
+    append(path, entry)
     return 0
 
 

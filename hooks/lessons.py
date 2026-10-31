@@ -71,7 +71,10 @@ MATCH_STOP = set("the and for with this that not use run file files when from ne
                  "too very who why would could tool input output exit code status returned "
                  # path pieces and Python noise that matched unrelated lessons on a real KeyError ("claude" from ~/.claude)
                  "claude users documents projects python python3 json print type name text path data true false none "
-                 "import module object list dict str int key value self return def call traceback".split())
+                 "import module object list dict str int key value self return def call traceback "
+                 "found unable cannot missing using expected invalid unknown".split())
+MATCH_MIN_LEN = 4  # shorter words ("new", "get", "css") matched unrelated lessons
+MATCH_MIN_SHARED = 2  # one shared word pulled in 52 of 62 live matches, nearly all noise
 
 
 def repo_key(cwd: str) -> str | None:
@@ -171,17 +174,22 @@ def last_assistant_text(transcript_path: str, limit: int = EVIDENCE_CHARS) -> st
     return ""
 
 
-def matching(cwd: str, text: str, limit: int = 3) -> list[tuple[str, dict]]:
-    """Lessons whose distinctive words overlap `text`, best first: [(scope, item)]."""
-    words = {w for w in _norm(text) if len(w) >= 3 and w not in MATCH_STOP}
-    if not words:
+def matching(cwd: str, text: str, limit: int = 3, program: str = "") -> list[tuple[str, dict]]:
+    """Lessons sharing >= MATCH_MIN_SHARED distinctive words with `text`, or naming the failing `program`,
+    best first: [(scope, item)]."""
+    words = {w for w in _norm(text) if len(w) >= MATCH_MIN_LEN and w not in MATCH_STOP}
+    program = os.path.basename(program).lower()
+    if len(program) < 3 or program in MATCH_STOP:
+        program = ""
+    if not words and not program:
         return []
     scored = []
     for scope, path in (("this repo", path_for(cwd, False)), ("all repos", path_for(cwd, True))):
         for item in load(path):
-            shared = {w for w in _norm(item["text"]) if len(w) >= 3 and w not in MATCH_STOP} & words
-            if shared:
-                scored.append((len(shared), item["h"] - item["x"], scope, item))
+            lesson = {w for w in _norm(item["text"]) if len(w) >= 3 and w not in MATCH_STOP}
+            shared = len(lesson & (words | {program}))
+            if shared >= MATCH_MIN_SHARED or (program and program in lesson):
+                scored.append((shared, item["h"] - item["x"], scope, item))
     scored.sort(key=lambda s: (s[0], s[1]), reverse=True)
     return [(scope, item) for _, _, scope, item in scored[:limit]]
 
@@ -238,7 +246,8 @@ def hook(mode: str) -> int:
             tool_input = {}
         text = " ".join(str(x) for x in (str(event.get("error") or "")[:300], tool_input.get("command", ""),
                                           tool_input.get("file_path", "")))
-        hits = matching(cwd, text)
+        command = str(tool_input.get("command", "")).split()
+        hits = matching(cwd, text, program=command[0] if command else "")
         fired_path = _fired_path(event.get("session_id", ""))
         fired: list[str] = []
         if fired_path and fired_path.exists():
