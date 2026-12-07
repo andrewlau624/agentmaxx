@@ -21,7 +21,7 @@ real sessions, and the literature on fixing it): [quality-research.md](quality-r
 | Cheaper subagents? | Sonnet subagents −22% at equal pass; off by default for quality | RESULTS, LEDGER 7, 11 |
 | Compaction window? | 400k saves 12.6% over 30 days; forced early compaction cost Haiku 4 passes of 21 | RESULTS, LEDGER 9 |
 | What goes wrong in real sessions? | 68 corrections in 1,851 prompts: 23 misreads, 0 command loops; the research "nothing passes" loop ran 59 times | quality-research |
-| Are the shipped quality skills used? | 8 of them had 0 invocations in 30 days; moved to `skills-optional/` | LEDGER 23 |
+| Are the shipped quality skills used? | 8 of them had 0 invocations in 30 days; moved to `skills-optional/` (skills have since left agentmaxx for the claude-skills repo) | LEDGER 23 |
 
 Not measured yet: the `review` hook's false-positive rate and the effect of the
 `research` skill and query log; both need 30 days of transcripts after install.

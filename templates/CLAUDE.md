@@ -25,4 +25,4 @@ Every token in context is re-sent on every later turn, so a big tool result cost
 ## Done means verified
 Run the narrowest check that exercises the changed behavior before claiming success. Report what was verified and what wasn't. If a fix is partial, say what remains.
 
-For ranked search, call graphs, batched edits, or parallel checks, the `better-tools` skill lists CLI tools installed at `{{TOOLS_ROOT}}`.
+For ranked search, call graphs, batched edits, or parallel checks, `{{TOOLS_ROOT}}/README.md` lists CLI tools installed at `{{TOOLS_ROOT}}`.

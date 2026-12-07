@@ -11,8 +11,8 @@ Reports judge AUC next to the regex detector's AUC on the same docs, and the cit
 from correctly judged model docs, which are the candidate rules the regex misses.
 
 --matched removes the topic leak: for each sampled human doc, the model writes a twin from the
-same project name, title and headings, once plain ("model") and once with skills/human-voice
-loaded ("voice"). Without --matched, model docs are bench outputs about the fixture, the judge
+same project name, title and headings, once plain ("model") and once with the human-voice skill
+(~/.claude/skills/human-voice) loaded ("voice"). Without --matched, model docs are bench outputs about the fixture, the judge
 can tell them apart by topic alone, and only the phrase list means anything.
 """
 from __future__ import annotations
@@ -75,7 +75,7 @@ GEN = """Write the Markdown document `%s` for the open-source Python project %s.
 in this order:
 %s
 Aim for about %d words. Reply with the document only."""
-SKILL = Path(__file__).resolve().parent.parent / "skills" / "human-voice" / "SKILL.md"
+SKILL = Path.home() / ".claude" / "skills" / "human-voice" / "SKILL.md"  # from the claude-skills repo
 
 
 def headings(text: str) -> list[str]:

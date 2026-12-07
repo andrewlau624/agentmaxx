@@ -1,6 +1,6 @@
 # agentmaxx
 
-Hooks, settings and skills for Claude Code, Codex and OpenCode. Less context per turn, fewer loops.
+Hooks, settings and tools for Claude Code, Codex and OpenCode. Less context per turn, fewer loops.
 
 | Piece | Does | Number |
 |---|---|---|
@@ -13,12 +13,12 @@ Hooks, settings and skills for Claude Code, Codex and OpenCode. Less context per
 | `verify` | Runs tests, blocks "done" once on new failures | |
 | `review` | Fresh-context `claude -p` reviews task + diff, blocks once | 6 s, 2¢ |
 | `doctor` | Reads transcripts: where tokens go, which CLAUDE.md is fat, `--apply` | cache 86% of bill, 87k-token prefix, CLAUDE.md 28k of it |
-| `claude-md` skill | Diets a fat CLAUDE.md, nothing deleted | 57k → 4.1k tokens |
-| `research` skill | Stop criteria first, hypothesis map, disconfirming query | "nothing passes" ×59 vs "keep going" ×66 |
-| `better-*` | 21 bounded CLI tools | |
+| `better-*` | 21 bounded CLI tools; usage in [tools/README.md](tools/README.md) | |
 
 ```bash
 make install && agentmaxx doctor
 ```
 
 Off: `AGENTMAXX_{VERIFY,REVIEW,PROMPT_GUARD,RESEARCH_LOG}=0`. Per-repo: `agentmaxx init`. Method: [evals/RESULTS.md](evals/RESULTS.md).
+
+Skills (`claude-md`, `research`, `human-voice`, ...) are not part of agentmaxx: they live in the separate claude-skills repo, and `make install` never writes to or deletes from `~/.claude/skills`.

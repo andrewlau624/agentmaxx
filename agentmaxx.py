@@ -27,7 +27,7 @@ def _resolve_providers(provider_name: str | None) -> list:
 
 
 def install_global(provider_name: str | None) -> None:
-    """Install skills and tools into every detected provider's global config."""
+    """Install the contract and tools into every detected provider's global config."""
     providers = _resolve_providers(provider_name)
 
     if not providers:
@@ -87,7 +87,7 @@ def main() -> None:
 
     install_parser = subparsers.add_parser(
         "install",
-        help="Install agent maxx skills/tools into detected providers' global config.",
+        help="Install agent maxx contract/tools into detected providers' global config.",
     )
 
     install_parser.add_argument(

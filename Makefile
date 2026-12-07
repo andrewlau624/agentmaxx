@@ -20,7 +20,7 @@ stage:
 	}
 	@rm -rf "$(HOME)/.agentmaxx"
 	@mkdir -p "$(HOME)/.agentmaxx"
-	@cp -R agentmaxx.py providers skills templates tools hooks integrations mcp evals \
+	@cp -R agentmaxx.py providers templates tools hooks integrations mcp evals \
 		"$(HOME)/.agentmaxx/"
 	@find "$(HOME)/.agentmaxx" -name __pycache__ -type d -prune -exec rm -rf {} +
 	@mkdir -p "$(HOME)/.local/bin"
@@ -43,7 +43,6 @@ test:
 	python3 -m unittest discover -s tools -p "test_*.py"
 	python3 -m unittest discover -s evals -p "test_*.py" -t .
 	python3 -m unittest discover -s hooks -p "test_*.py"
-	python3 -m unittest discover -s skills/claude-md -p "test_*.py"
 
 telemetry:
 	python3 evals/token_telemetry.py

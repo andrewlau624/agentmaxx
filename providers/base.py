@@ -3,7 +3,6 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from pathlib import Path
 import re
-import os
 import shutil
 
 
@@ -58,15 +57,16 @@ class Provider(ABC):
         return self.global_root / "agentmaxx" / "tools"
 
     def install_global(self) -> None:
-        """Install the contract, skills, and tools machine-wide.
+        """Install the contract and tools machine-wide.
 
-        Re-run after any change to `templates/`, `tools/`, or `skills/`: all
-        three are derived from this repo, so install always overwrites. Every
+        Re-run after any change to `templates/` or `tools/`: both are derived
+        from this repo, so install always overwrites. Skills are not managed
+        here: they live in their own repo, and install never writes to or
+        deletes from any provider's skills directory. Every
         repo on the machine picks the new version up without further setup —
         `init` is only needed to scope the contract to a single repo.
         """
         self._inject_rules(self.global_root / self.global_rules_filename)
-        self.install_skills()
         self.install_tools()
         self.install_mcp()
 
@@ -148,22 +148,6 @@ class Provider(ABC):
         exclude_path.write_text(f"{existing}{separator}{filename}\n")
 
         print(f"ignore  {exclude_path} ({filename})")
-
-    def install_skills(self) -> None:
-        self._copy_directory(
-            self.source_root / "skills",
-            self.global_root / "skills",
-        )
-        # skills-optional/ holds skills the transcripts showed never fire;
-        # they still install on request so nothing is lost.
-        optional = self.source_root / "skills-optional"
-        if os.environ.get("AGENTMAXX_OPTIONAL_SKILLS") == "1" and optional.is_dir():
-            self._copy_directory(optional, self.global_root / "skills")
-        for skill in (self.global_root / "skills").glob("*/SKILL.md"):
-            installed = skill
-            text = installed.read_text()
-            if TOOLS_ROOT_PLACEHOLDER in text:
-                installed.write_text(text.replace(TOOLS_ROOT_PLACEHOLDER, str(self.tools_root)))
 
     def install_tools(self) -> None:
         # This directory is owned entirely by agentmaxx, so clearing it is

@@ -90,25 +90,3 @@ class OpenCodeProvider(Provider):
         plugins_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(plugin_src, plugins_dir / plugin_src.name)
         print(f"copy  {plugins_dir / plugin_src.name}")
-
-    def install_skills(self) -> None:
-        # opencode discovers ~/.claude/skills natively and skill names must be
-        # unique across discovery locations, so only copy skills the Claude
-        # install does not already provide.
-        claude_skills = Path.home() / ".claude" / "skills"
-        source_root = self.source_root / "skills"
-
-        if not source_root.exists():
-            return
-
-        for skill_dir in source_root.iterdir():
-            if not skill_dir.is_dir():
-                continue
-
-            if (claude_skills / skill_dir.name / "SKILL.md").exists():
-                continue
-
-            self._copy_directory(
-                skill_dir,
-                self.global_root / "skills" / skill_dir.name,
-            )

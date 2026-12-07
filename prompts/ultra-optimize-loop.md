@@ -131,7 +131,7 @@ Any output an agent produces through agentmaxx must not read as AI-made. That co
 
 ### 1. Catalog
 
-Build `skills/no-ai-tells/` (or extend the existing skills) with a catalog of signals per medium, sourced from:
+Build a `no-ai-tells` skill in the claude-skills repo (or extend the existing skills there; agentmaxx no longer ships skills) with a catalog of signals per medium, sourced from:
 - Wikipedia's "Signs of AI writing"
 - published detector features
 - design critiques of AI-generated UI

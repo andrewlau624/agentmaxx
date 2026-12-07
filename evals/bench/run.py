@@ -18,6 +18,8 @@ CACHE = os.path.expanduser("~/.cache/agentmaxx-bench")
 if os.path.exists(f"{REAL}/tasks.json"):
     TASKS.update(json.load(open(f"{REAL}/tasks.json")))
 ARMS = json.load(open(f"{B}/arms.json"))
+SKILLS = os.path.expanduser(os.environ.get("AGENTMAXX_SKILLS", "~/.claude/skills"))
+BENCH_SKILLS = ["better-tools", "claude-md", "design-system-ui", "fast-commit", "human-voice", "research", "spec-first", "verify-pr"]
 
 def fill(text):
     return text.replace("{AMX}", AMX).replace("{BENCH}", B).replace("{{TOOLS_ROOT}}", f"{AMX}/tools")
@@ -29,8 +31,10 @@ def setup(arm, d):
         dst = os.path.join(d, dst); os.makedirs(os.path.dirname(dst), exist_ok=True)
         open(dst, "w").write(fill(open(os.path.join(B, fill(src))).read()))
     if a.get("skills"):
-        # what `make install` puts in ~/.claude/skills; bench runs don't load user skills
-        shutil.copytree(f"{AMX}/skills", f"{d}/.claude/skills", dirs_exist_ok=True)
+        # the owner's skills (claude-skills repo, linked into ~/.claude/skills);
+        # bench runs don't load user skills, so copy the ones the arms measured
+        for name in BENCH_SKILLS:
+            shutil.copytree(f"{SKILLS}/{name}", f"{d}/.claude/skills/{name}", dirs_exist_ok=True)
     if a.get("mcp"):
         json.dump({"mcpServers": {"agentmaxx": {"command": "python3", "args": [f"{AMX}/mcp/better_mcp.py"]}}},
                   open(f"{d}/.mcp-arm.json", "w"))
